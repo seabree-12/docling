@@ -1,0 +1,455 @@
+# SPDX-FileCopyrightText: The Docling Contributors
+# SPDX-License-Identifier: MIT
+
+import logging
+import re
+import unicodedata
+from collections import Counter, defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import lru_cache
+from hashlib import sha256
+from os import environ
+from pathlib import Path
+from threading import Lock
+from time import perf_counter
+from typing import Literal
+
+import numpy
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field, FiniteFloat, ValidationError
+from starlette.concurrency import run_in_threadpool
+
+from web.semantic import Sentence, get_encoder
+from web.trace_index import SEMANTIC_LIMIT, SEMANTIC_THRESHOLD, EvidenceVectorIndex
+
+MAX_REQUEST_BYTES = 4 * 1024 * 1024
+MAX_STATEMENTS = 500
+MAX_EVIDENCE = 3_500
+MAX_HITS = 3
+MAX_WINDOW_CHARS = 1_600
+NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+NEGATION = re.compile(r"(?:没有|未曾|尚未|未能|否认|并非|未|不)[\w]{0,3}$")
+NEGATIVE_SUFFIX = re.compile(r"^(?:一事|之说|的说法)?(?:不实|有误|尚未证实)")
+logger = logging.getLogger(__name__)
+processing = Lock()
+router = APIRouter(prefix="/api/trace")
+
+
+class StatementText(BaseModel):
+    text: str = Field(min_length=1, max_length=2_400)
+
+
+class EvidenceText(StatementText):
+    source: int = Field(ge=0)
+    page: int | None = Field(default=None, ge=1)
+    order: int = Field(ge=0)
+    filename: str | None = Field(default=None, max_length=1024)
+    line: int | None = Field(default=None, ge=1)
+    line_indexes: list[int] = Field(default_factory=list, max_length=2000)
+    boxes: list[tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat]] = Field(
+        default_factory=list, max_length=2000
+    )
+
+
+class TraceInput(BaseModel):
+    statements: list[StatementText] = Field(min_length=1, max_length=MAX_STATEMENTS)
+    evidence: list[EvidenceText] = Field(min_length=1, max_length=MAX_EVIDENCE)
+
+
+@dataclass(frozen=True)
+class TraceHit:
+    evidence_indexes: tuple[int, ...]
+    status: Literal["match", "review"]
+    notes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TraceResult:
+    status: Literal["match", "review", "missing"]
+    hits: tuple[TraceHit, ...] = ()
+
+
+@dataclass(frozen=True)
+class TraceRun:
+    results: list[TraceResult]
+    elapsed_ms: float
+    query_vectors: int
+    evidence_vectors: int
+
+
+@dataclass(frozen=True)
+class TraceComparison:
+    immediate: TraceRun
+    persisted: TraceRun
+    index_ms: float
+    index_reused: bool
+    index_size: int
+    changed_statement_indexes: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class _Window:
+    indexes: tuple[int, ...]
+    text: str
+    normalized: str
+    grams: frozenset[str]
+    numbers: frozenset[str]
+
+
+def _normalized(text: str) -> str:
+    return "".join(
+        char
+        for char in unicodedata.normalize("NFKC", text).casefold()
+        if char.isalnum()
+    )
+
+
+def _numbers(text: str) -> frozenset[str]:
+    return frozenset(
+        match.replace(",", "")
+        for match in NUMBER.findall(unicodedata.normalize("NFKC", text))
+    )
+
+
+def _bigrams(text: str) -> frozenset[str]:
+    return frozenset(text[index : index + 2] for index in range(len(text) - 1))
+
+
+def _windows(evidence: list[EvidenceText]) -> list[_Window]:
+    windows: list[_Window] = []
+    for index, start in enumerate(evidence):
+        indexes: list[int] = []
+        texts: list[str] = []
+        chars = 0
+        for position in range(index, min(len(evidence), index + 3)):
+            item = evidence[position]
+            if (item.source, item.page, item.order) != (
+                start.source,
+                start.page,
+                start.order + position - index,
+            ):
+                break
+            chars += len(item.text)
+            if position != index and chars > MAX_WINDOW_CHARS:
+                break
+            indexes.append(position)
+            texts.append(item.text)
+            text = "\n".join(texts)
+            normalized = _normalized(text)
+            if normalized:
+                windows.append(
+                    _Window(
+                        tuple(indexes),
+                        text,
+                        normalized,
+                        _bigrams(normalized),
+                        _numbers(text),
+                    )
+                )
+    return windows
+
+
+def _literal_hit(query: str, source: _Window) -> tuple[bool, bool]:
+    if len(query) < 6 and query != source.normalized:
+        return False, False
+    index = source.normalized.find(query)
+    if index < 0:
+        return False, False
+    end = index + len(query)
+    if (index and query[0].isdigit() and source.normalized[index - 1].isdigit()) or (
+        end < len(source.normalized)
+        and query[-1].isdigit()
+        and source.normalized[end].isdigit()
+    ):
+        return False, False
+    negative = bool(
+        NEGATION.search(source.normalized[max(0, index - 8) : index])
+        or NEGATIVE_SUFFIX.match(source.normalized[end : end + 10])
+    )
+    return True, negative
+
+
+def _rank(
+    query: str,
+    numbers: frozenset[str],
+    grams: frozenset[str],
+    candidates: set[int],
+    windows: list[_Window],
+    similarities: dict[int, float],
+) -> TraceResult:
+    ranked: list[tuple[float, TraceHit]] = []
+    for index in candidates:
+        window = windows[index]
+        exact, negative = _literal_hit(query, window)
+        shared = len(grams & window.grams)
+        coverage = shared / max(1, len(grams))
+        precision = shared / max(1, len(window.grams))
+        semantic = similarities.get(index, 0.0)
+        if not exact and not (
+            (shared >= 3 and coverage >= 0.34 and precision >= 0.13) or semantic >= 0.89
+        ):
+            continue
+        notes = []
+        if exact and negative:
+            notes.append("可能含否定表述")
+        if numbers and not numbers <= window.numbers:
+            notes.append("数字需核对")
+        if exact and not notes:
+            score = 3 + len(query) / len(window.normalized)
+            ranked.append((score, TraceHit(window.indexes, "match", ())))
+        else:
+            score = 0.6 * coverage + 0.25 * precision + 0.15 * semantic
+            ranked.append((score, TraceHit(window.indexes, "review", tuple(notes))))
+
+    hits: list[TraceHit] = []
+    used: set[int] = set()
+    for _, hit in sorted(
+        ranked,
+        key=lambda item: (
+            -item[0],
+            len(item[1].evidence_indexes),
+            item[1].evidence_indexes,
+        ),
+    ):
+        if used.intersection(hit.evidence_indexes):
+            continue
+        hits.append(hit)
+        used.update(hit.evidence_indexes)
+        if len(hits) == MAX_HITS:
+            break
+    return TraceResult(hits[0].status, tuple(hits)) if hits else TraceResult("missing")
+
+
+def compare_text(
+    statements: list[StatementText],
+    evidence: list[EvidenceText],
+    *,
+    encode: Callable[[list[str]], list[list[float]] | None] | None = None,
+    search: Callable[[list[str]], list[dict[int, float]]] | None = None,
+) -> list[TraceResult]:
+    windows = _windows(evidence)
+    postings: dict[str, list[int]] = defaultdict(list)
+    exact_index: dict[str, list[int]] = defaultdict(list)
+    for index, window in enumerate(windows):
+        exact_index[window.normalized].append(index)
+        for gram in window.grams:
+            postings[gram].append(index)
+
+    queries = [_normalized(item.text) for item in statements]
+    indexed: list[tuple[frozenset[str], set[int]]] = []
+    results = []
+    for query, statement in zip(queries, statements, strict=True):
+        grams = _bigrams(query)
+        candidates = set(exact_index.get(query, ()))
+        if grams:
+            # Common fragments must not dominate the candidate list for a long filing.
+            counts: Counter[int] = Counter()
+            for gram in grams:
+                counts.update(postings.get(gram, ()))
+            candidates.update(index for index, _ in counts.most_common(120))
+        indexed.append((grams, candidates))
+        results.append(
+            _rank(query, _numbers(statement.text), grams, candidates, windows, {})
+        )
+
+    unresolved = [
+        index for index, result in enumerate(results) if result.status != "match"
+    ]
+    singles = [
+        index for index, window in enumerate(windows) if len(window.indexes) == 1
+    ]
+    if not ((encode or search) and unresolved and singles):
+        return results
+
+    query_texts = [statements[index].text for index in unresolved]
+    if search is not None:
+        matches_by_query = search(query_texts)
+    else:
+        assert encode is not None
+        vectors = encode(query_texts + [windows[index].text for index in singles])
+        if vectors is None:
+            return results
+        array = numpy.asarray(vectors, dtype=numpy.float32)
+        query_vectors = array[: len(unresolved)]
+        evidence_vectors = array[len(unresolved) :]
+        matches_by_query = []
+        for vector in query_vectors:
+            scores = evidence_vectors @ vector
+            best = numpy.argsort(-scores, kind="stable")[:SEMANTIC_LIMIT]
+            matches_by_query.append(
+                {
+                    windows[singles[int(offset)]].indexes[0]: float(scores[offset])
+                    for offset in best
+                    if scores[offset] >= SEMANTIC_THRESHOLD
+                }
+            )
+
+    window_by_evidence = {windows[index].indexes[0]: index for index in singles}
+    for hits, index in zip(matches_by_query, unresolved, strict=True):
+        matches = {
+            window_by_evidence[evidence_index]: score
+            for evidence_index, score in hits.items()
+        }
+        grams, candidates = indexed[index]
+        results[index] = _rank(
+            queries[index],
+            _numbers(statements[index].text),
+            grams,
+            candidates | matches.keys(),
+            windows,
+            matches,
+        )
+    return results
+
+
+def _encode(texts: list[str]) -> list[list[float]] | None:
+    configured = environ.get("DOCLING_WEB_EMBEDDING_DIR")
+    if not configured:
+        return None
+    try:
+        return get_encoder(Path(configured).expanduser()).encode(
+            [Sentence(index, (), 0, text) for index, text in enumerate(texts)]
+        )
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        logger.warning("Trace semantic model unavailable (%s)", type(exc).__name__)
+        return None
+
+
+def _compare(data: TraceInput) -> list[TraceResult]:
+    with processing:
+        return compare_text(data.statements, data.evidence, encode=_encode)
+
+
+@lru_cache(maxsize=4)
+def _model_digest(files: tuple[tuple[Path, int, int], ...]) -> str:
+    digest = sha256()
+    for path, _, _ in files:
+        digest.update(path.name.encode())
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+    return digest.hexdigest()
+
+
+def _benchmark(data: TraceInput) -> TraceComparison:
+    configured = environ.get("DOCLING_WEB_EMBEDDING_DIR")
+    if not configured:
+        raise HTTPException(status_code=503, detail="请先配置本地 Embedding 模型。")
+    root = Path(
+        environ.get("DOCLING_WEB_TRACE_INDEX_DIR", "~/.cache/docling/trace-qdrant")
+    ).expanduser()
+    model = Path(configured).expanduser()
+    evidence_indexes = [
+        index for index, item in enumerate(data.evidence) if _normalized(item.text)
+    ]
+    if not evidence_indexes:
+        raise HTTPException(status_code=422, detail="没有可用于生成向量的证据文本。")
+
+    with processing:
+        try:
+            files = []
+            for name in (
+                "config.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "model.safetensors",
+            ):
+                path = model / name
+                if name == "tokenizer_config.json" and not path.exists():
+                    continue
+                info = path.stat()
+                files.append((path, info.st_size, info.st_mtime_ns))
+            version = _model_digest(tuple(files))
+            encoder = get_encoder(model)
+
+            def encode(texts: list[str]) -> list[list[float]]:
+                return encoder.encode(
+                    [Sentence(i, (), 0, text) for i, text in enumerate(texts)]
+                )
+
+            baseline_count = 0
+
+            def encode_baseline(texts: list[str]) -> list[list[float]]:
+                nonlocal baseline_count
+                baseline_count += len(texts)
+                return encode(texts)
+
+            started = perf_counter()
+            baseline = compare_text(
+                data.statements, data.evidence, encode=encode_baseline
+            )
+            baseline_ms = (perf_counter() - started) * 1000
+            started = perf_counter()
+            with EvidenceVectorIndex(
+                root, version, [data.evidence[i] for i in evidence_indexes]
+            ) as index:
+                created_count = index.prepare(encode)
+                index_ms = (perf_counter() - started) * 1000
+                query_count = 0
+
+                def search(texts: list[str]) -> list[dict[int, float]]:
+                    nonlocal query_count
+                    query_count += len(texts)
+                    return [
+                        {
+                            evidence_indexes[point]: score
+                            for point, score in matches.items()
+                        }
+                        for matches in index.search(encode(texts))
+                    ]
+
+                started = perf_counter()
+                indexed = compare_text(data.statements, data.evidence, search=search)
+                indexed_ms = (perf_counter() - started) * 1000
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            logger.warning(
+                "Persistent trace comparison failed (%s)", type(exc).__name__
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="无法使用本地 Qdrant 索引。请检查依赖、模型和索引目录。",
+            ) from exc
+
+    baseline_evidence = len(evidence_indexes) if baseline_count else 0
+    return TraceComparison(
+        TraceRun(
+            baseline, baseline_ms, baseline_count - baseline_evidence, baseline_evidence
+        ),
+        TraceRun(indexed, indexed_ms, query_count, 0),
+        index_ms,
+        created_count == 0,
+        len(evidence_indexes),
+        tuple(
+            i
+            for i, (left, right) in enumerate(zip(baseline, indexed, strict=True))
+            if left != right
+        ),
+    )
+
+
+async def _read_input(request: Request) -> TraceInput:
+    body = bytearray()
+    async for block in request.stream():
+        if len(body) + len(block) > MAX_REQUEST_BYTES:
+            raise HTTPException(
+                status_code=413, detail="溯源文本超过 4 MB。请分批处理。"
+            )
+        body.extend(block)
+    try:
+        return TraceInput.model_validate_json(body)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="请提供有效的文书条目和证据文本。单次最多 500 条文书内容和 3500 条证据文本。",
+        ) from exc
+
+
+@router.post("/compare")
+async def compare_statement_sources(request: Request) -> list[TraceResult]:
+    return await run_in_threadpool(_compare, await _read_input(request))
+
+
+@router.post("/benchmark")
+async def benchmark_statement_sources(request: Request) -> TraceComparison:
+    return await run_in_threadpool(_benchmark, await _read_input(request))

@@ -22,7 +22,7 @@ button, a, input, summary, pre { outline-offset: 4px; }
 .app-header { background: #fff; border-bottom: 1px solid var(--border); }
 .header-inner, .workspace { width: min(1180px, calc(100% - 64px)); margin-inline: auto; }
 .header-inner { min-height: 64px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.header-tools { display: flex; align-items: center; gap: 12px; }
+.header-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 0 12px; }
 .nav-link { display: inline-flex; align-items: center; text-decoration: none; white-space: nowrap; }
 .nav-link:hover { background: var(--pale-blue); }
 .brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ink); text-decoration: none; font-size: 20px; font-weight: 750; letter-spacing: -.03em; }

@@ -35,6 +35,22 @@ docling-tools models download rapidocr --rapidocr-backend-lang torch:ch \
 
 HTTP 接口 `POST /api/ocr/page?page=1` 接收文件的二进制请求体。返回的 `lines` 包含 OCR 原始行，每行含 `left`、`top`、`right` 和 `bottom`，坐标以预览左上角为原点，并按图像宽高归一化到 `0` 到 `1`。合并后的 `segments` 包含 `text` 和从零开始的原始行索引 `line_indexes`。
 
+## 文书溯源
+
+在同一工作台顶部打开「文书溯源」，或访问 <http://127.0.0.1:5003/workspace/trace.html>。上传一份 Word、语义分片 JSON 或纯文本作为文书。证据可多选图片、PDF、OCR JSON、Markdown 或纯文本，然后点击「开始比对」。OCR 对照页的「下载本页 JSON」会导出文字、原页和对应的识别框。
+
+选择左侧条目，可查看右侧的证据原文、文件名和页码或行号。直接匹配的文字标为「原文命中」，语义相似或出现数字、否定表述差异时标为「待核对」。匹配结果用于定位和复核证据。导入 OCR 页 JSON 或证据原件时，可在预览中查看对应的识别框。导入 Markdown 或文本时，使用原文件的行号回查。
+
+每次最多处理 500 条文书、3500 条证据文本和 30 页原图。原始 Word、图片和 PDF 单个文件最大 20 MB。解析结果文件单个最大 96 MB。较大的证据 PDF 可以先导出 OCR 解析文本再导入。Markdown 里的内嵌图片会在导入时略过。配置 `DOCLING_WEB_EMBEDDING_DIR` 后，页面会用本机语义模型查找需要人工核对的候选段落。
+
+### 对比即时检索和持久化索引
+
+先在工作台使用的 Python 环境安装 `qdrant-client>=1.10,<2`，配置 `DOCLING_WEB_EMBEDDING_DIR` 后重新启动工作台。在文书溯源页点击「对比两种检索」。原有的「开始比对」继续运行即时检索。
+
+首次比对会把证据分片的向量、原文、出处和识别框坐标写入本机 Qdrant。默认目录是 `~/.cache/docling/trace-qdrant`，可用 `DOCLING_WEB_TRACE_INDEX_DIR` 修改。再次导入同一批证据时，即使更换文书或重启工作台，也会复用已保存的证据向量。证据分片、出处或模型文件变化后会使用单独的索引。
+
+页面分别显示即时检索、Qdrant 查询和索引准备的耗时，以及各阶段新算的向量数量。可切换两种结果并筛选「有差异」的条目。两种方式使用同一模型、同一套文字匹配和数字核对规则。此比较使用 Qdrant 的精确向量查询，主要观察持久化与复用的差异。
+
 ## Word 文档语义分片
 
 工作台顶部的「语义分片」打开 `/workspace/semantic.html`。上传 Word 并处理后，默认显示带分片框的 Word 页面。跨页的同一分片使用相同编号。可切换到分片文本、句子框和正文，并下载 Markdown 或 JSON。

@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>文书溯源 · Docling</title>
+    <link rel="stylesheet" href="./workspace.css">
+    <link rel="stylesheet" href="./trace.css">
+    <script src="./trace.js" defer></script>
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="header-inner">
+        <a class="brand" href="./" aria-label="Docling 文档工作台">
+          <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span>Docling</span>
+        </a>
+        <nav class="header-tools" aria-label="工作台">
+          <a class="text-button nav-link" href="./">文档转换</a>
+          <a class="text-button nav-link" href="./ocr.html">OCR 对照</a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="workspace trace-workspace">
+      <div class="intro trace-intro">
+        <h1>文书溯源</h1>
+        <p>从文书条目查找对应的 OCR 原文，并定位到证据页或文本行。</p>
+      </div>
+
+      <form id="trace-form" class="panel trace-inputs">
+        <label class="trace-input">
+          <strong>文书</strong>
+          <input id="trace-statement" type="file" accept=".doc,.docx,.json,.txt,.md" required>
+          <span class="hint">Word、语义分片 JSON 或文本</span>
+        </label>
+        <label class="trace-input">
+          <strong>OCR 证据</strong>
+          <input id="trace-evidence" type="file" accept=".png,.jpg,.jpeg,.webp,.pdf,.json,.md,.txt" multiple required>
+          <span class="hint">可多选图片、PDF、OCR JSON 或 Markdown</span>
+        </label>
+        <div class="trace-submit">
+          <button id="trace-start" type="submit" class="primary">开始比对</button>
+          <button id="trace-compare" type="submit" class="text-button">对比两种检索</button>
+        </div>
+      </form>
+      <p id="trace-progress" class="trace-progress hint" role="status"></p>
+      <p id="trace-error" class="error" role="alert" hidden></p>
+
+      <section id="trace-benchmark" class="panel trace-benchmark" aria-labelledby="trace-benchmark-title" hidden>
+        <div class="trace-panel-heading">
+          <h2 id="trace-benchmark-title">检索对比</h2>
+          <span id="trace-index-state" class="hint"></span>
+        </div>
+        <dl class="trace-metrics">
+          <div><dt>即时计算</dt><dd id="trace-immediate-metric"></dd></div>
+          <div><dt>Qdrant 索引查询</dt><dd id="trace-index-metric"></dd></div>
+          <div><dt>结果有差异的条目</dt><dd id="trace-changed-metric"></dd></div>
+        </dl>
+        <p class="trace-summary hint">耗时包含匹配与排序。Qdrant 的索引准备时间单独列出。</p>
+      </section>
+
+      <div class="trace-grid">
+        <section class="panel trace-panel" aria-labelledby="trace-list-title">
+          <div class="trace-panel-heading">
+            <h2 id="trace-list-title">文书条目</h2>
+            <div class="trace-filters">
+              <select id="trace-mode" aria-label="查看检索方式" hidden>
+                <option value="immediate">即时计算</option>
+                <option value="persisted">Qdrant 索引</option>
+              </select>
+              <select id="trace-filter" aria-label="筛选比对结果" disabled>
+                <option value="all">全部</option>
+                <option value="match">原文命中</option>
+                <option value="review">待核对</option>
+                <option value="missing">未找到</option>
+                <option id="trace-changed-filter" value="changed" hidden>有差异</option>
+              </select>
+            </div>
+          </div>
+          <p id="trace-summary" class="trace-summary hint" hidden></p>
+          <p id="trace-list-empty" class="trace-empty">比对后在这里选择一条文书内容。</p>
+          <ol id="trace-statements" class="trace-statements" hidden></ol>
+        </section>
+        <section class="panel trace-panel" aria-labelledby="trace-source-title">
+          <div class="trace-panel-heading">
+            <h2 id="trace-source-title">证据出处</h2>
+            <span id="trace-selected" class="hint"></span>
+          </div>
+          <p id="trace-source-empty" class="trace-empty">选择左侧条目以查看原文和出处。</p>
+          <div id="trace-sources" class="trace-sources" hidden>
+            <ol id="trace-hits" class="trace-hits" aria-label="候选证据"></ol>
+            <div id="trace-location" class="trace-location" hidden>
+              <p id="trace-caption" class="trace-caption"></p>
+              <div id="trace-preview" class="trace-preview" tabindex="0" aria-label="原页预览" hidden>
+                <div class="trace-paper">
+                  <img id="trace-image" alt="OCR 证据原页">
+                  <div id="trace-boxes" class="trace-boxes" aria-hidden="true"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>

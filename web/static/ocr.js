@@ -14,6 +14,7 @@ const zoom = byId("zoom");
 const lineDisplay = byId("line-display");
 const selectionInfo = byId("selection-info");
 const copyButton = byId("copy-text");
+const downloadButton = byId("download-ocr");
 const previous = byId("prev-page");
 const next = byId("next-page");
 const compact = matchMedia("(max-width: 760px)");
@@ -45,6 +46,7 @@ function updateButtons() {
   previous.disabled = busy || !page || page.page <= 1;
   next.disabled = busy || !page || page.page >= page.page_count;
   copyButton.disabled = busy || !page?.lines.length;
+  downloadButton.disabled = busy || !page;
   zoom.disabled = !page;
   lineDisplay.disabled = busy || !page?.lines.length;
 }
@@ -270,4 +272,15 @@ copyButton.addEventListener("click", async () => {
   } catch {
     selectionInfo.textContent = "浏览器未能写入剪贴板";
   }
+});
+
+downloadButton.addEventListener("click", () => {
+  if (!page) return;
+  const data = new Blob([JSON.stringify({ ...page, filename: file.name })], { type: "application/json" });
+  const source = URL.createObjectURL(data);
+  const link = document.createElement("a");
+  link.href = source;
+  link.download = `${file.name.replace(/\.[^.]+$/, "")}-第${page.page}页-OCR.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(source), 1000);
 });

@@ -31,7 +31,7 @@
 .ocr-line-number { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .ocr-pagination, .ocr-text-actions { display: flex; min-height: 54px; align-items: center; gap: 8px; padding: 4px 14px; border-top: 1px solid var(--border); }
 .ocr-pagination { justify-content: center; }
-.ocr-text-actions { justify-content: space-between; }
+.ocr-text-actions { flex-wrap: wrap; justify-content: space-between; }
 @media (max-width: 760px) {
   .ocr-workspace { width: calc(100% - 36px); padding-block: 24px; }
   .ocr-intro { align-items: start; flex-direction: column; }
