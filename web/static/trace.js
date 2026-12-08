@@ -14,6 +14,7 @@ const filter = byId("trace-filter");
 const mode = byId("trace-mode");
 const statementList = byId("trace-statements");
 const hitList = byId("trace-hits");
+const rankingLists = [byId("trace-vector-hits"), byId("trace-hybrid-hits")];
 const preview = byId("trace-preview");
 
 let statements = [];
@@ -22,6 +23,7 @@ let results = [];
 let selected = null;
 let pages = new Map();
 let benchmark = null;
+let rankings = null;
 let changed = new Set();
 let loadedFiles = [];
 
@@ -218,11 +220,7 @@ function clearPreview() {
   byId("trace-boxes").replaceChildren();
 }
 
-function showSource(index) {
-  const hit = results[selected].hits[index];
-  const items = hit.evidence_indexes.map((id) => evidence[id]);
-  [...hitList.querySelectorAll("button")].forEach((button, position) =>
-    button.setAttribute("aria-pressed", String(position === index)));
+function showSource(items) {
   clearPreview();
   byId("trace-location").hidden = false;
   const owner = pages.get(items[0].pageKey);
@@ -253,17 +251,72 @@ function showSource(index) {
   image.src = `data:image/png;base64,${owner.image}`;
 }
 
+function showRankings(index) {
+  const ranking = rankings.statements[index];
+  const pairs = [ranking.vector, ranking.hybrid];
+  hitList.hidden = true;
+  byId("trace-sources").hidden = false;
+  byId("trace-source-empty").hidden = true;
+  byId("trace-rankings").hidden = false;
+  clearPreview();
+
+  function chooseEvidence(id) {
+    for (const list of rankingLists) {
+      for (const button of list.querySelectorAll("button")) {
+        button.setAttribute("aria-pressed", String(Number(button.dataset.evidence) === id));
+      }
+    }
+    showSource([evidence[id]]);
+  }
+
+  for (const [column, list] of rankingLists.entries()) {
+    const opposite = new Map(pairs[1 - column].map((hit, position) => [hit.evidence_index, position + 1]));
+    list.replaceChildren(...pairs[column].map((hit, position) => {
+      const item = evidence[hit.evidence_index];
+      const rank = position + 1;
+      const otherRank = opposite.get(hit.evidence_index);
+      const oppositeLabel = column === 0 ? "混合" : "向量";
+      const movement = otherRank - rank;
+      let change = `${oppositeLabel}第 ${otherRank} 名`;
+      if (otherRank === undefined) {
+        change = column === 0 ? "混合跌出前列" : "混合新进前列";
+      } else if (column === 1 && movement !== 0) {
+        change = `${change} · ${movement > 0 ? "上升" : "下降"} ${Math.abs(movement)} 名`;
+      }
+      const entry = document.createElement("li");
+      const button = element("button", "trace-choice");
+      button.type = "button";
+      button.dataset.evidence = hit.evidence_index;
+      const header = element("span", "trace-choice-header");
+      header.append(element("strong", "", `第 ${rank} 名`), element("span", otherRank === rank ? "trace-badge" : "trace-badge trace-rank-change", change));
+      const bm25 = hit.bm25_rank === null ? "未进入 BM25 候选" : `BM25 第 ${hit.bm25_rank} 名`;
+      button.append(header, element("span", "hint", sourceDescription([item])), element("p", "", item.text), element("span", "hint", bm25));
+      button.addEventListener("click", () => chooseEvidence(hit.evidence_index));
+      entry.append(button);
+      return entry;
+    }));
+  }
+  const first = ranking.hybrid[0] ?? ranking.vector[0];
+  if (first) chooseEvidence(first.evidence_index);
+}
+
 function chooseStatement(index) {
   selected = index;
   statementList.querySelectorAll("[data-index]").forEach((button) =>
     button.setAttribute("aria-pressed", String(Number(button.dataset.index) === index)));
-  const result = results[index];
   byId("trace-selected").textContent = `文书条目 ${index + 1}`;
+  if (rankings) {
+    showRankings(index);
+    return;
+  }
+  hitList.hidden = false;
+  byId("trace-rankings").hidden = true;
+  const result = results[index];
   byId("trace-source-empty").hidden = result.hits.length > 0;
   byId("trace-source-empty").textContent = "在本次导入的 OCR 证据中未找到对应内容。";
   byId("trace-sources").hidden = !result.hits.length;
   clearPreview();
-  hitList.replaceChildren(...result.hits.map((hit, hitIndex) => {
+  hitList.replaceChildren(...result.hits.map((hit) => {
     const items = hit.evidence_indexes.map((id) => evidence[id]);
     const entry = document.createElement("li");
     const button = element("button", "trace-choice");
@@ -272,11 +325,16 @@ function chooseStatement(index) {
     header.append(badge(hit.status), element("span", "hint", sourceDescription(items)));
     button.append(header, element("p", "", items.map((item) => item.text).join("\n")));
     if (hit.notes.length) button.append(element("span", "hint", hit.notes.join(" · ")));
-    button.addEventListener("click", () => showSource(hitIndex));
+    button.addEventListener("click", () => {
+      for (const candidate of hitList.querySelectorAll("button")) {
+        candidate.setAttribute("aria-pressed", String(candidate === button));
+      }
+      showSource(items);
+    });
     entry.append(button);
     return entry;
   }));
-  if (result.hits.length) showSource(0);
+  hitList.querySelector("button")?.click();
 }
 
 function showStatements() {
@@ -293,7 +351,12 @@ function showStatements() {
     button.dataset.index = index;
     const header = element("span", "trace-choice-header");
     const context = statement.section ? ` · ${statement.section}` : "";
-    header.append(badge(results[index].status), element("span", "hint", `条目 ${index + 1}${context}`));
+    if (rankings) {
+      header.append(element("span", "trace-badge", changed.has(index) ? "排名有变化" : "排名相同"));
+    } else {
+      header.append(badge(results[index].status));
+    }
+    header.append(element("span", "hint", `条目 ${index + 1}${context}`));
     button.append(header, element("p", "", statement.text));
     button.addEventListener("click", () => chooseStatement(index));
     entry.append(button);
@@ -311,9 +374,14 @@ function showStatements() {
 }
 
 function showSummary() {
-  const counts = { match: 0, review: 0, missing: 0 };
-  for (const result of results) counts[result.status] += 1;
-  byId("trace-summary").textContent = `原文命中 ${counts.match} · 待核对 ${counts.review} · 未找到 ${counts.missing}`;
+  if (rankings) {
+    const index = rankings.index_reused ? "已复用索引" : "已建立索引";
+    byId("trace-summary").textContent = `前 ${rankings.top_k} 名有变化 ${changed.size} / ${statements.length} 条 · ${index}`;
+  } else {
+    const counts = { match: 0, review: 0, missing: 0 };
+    for (const result of results) counts[result.status] += 1;
+    byId("trace-summary").textContent = `原文命中 ${counts.match} · 待核对 ${counts.review} · 未找到 ${counts.missing}`;
+  }
   byId("trace-summary").hidden = false;
   showStatements();
 }
@@ -348,16 +416,24 @@ byId("trace-form").addEventListener("submit", async (event) => {
     return;
   }
   const compare = event.submitter?.id === "trace-compare";
-  const inputControls = [statementInput, evidenceInput, byId("trace-start"), byId("trace-compare")];
+  const rank = event.submitter?.id === "trace-compare-ranking";
+  const inputControls = [statementInput, evidenceInput, ...byId("trace-form").querySelectorAll('[type="submit"]')];
   for (const control of [...inputControls, filter]) control.disabled = true;
   setError();
   selected = null;
   results = [];
   benchmark = null;
+  rankings = null;
   changed = new Set();
   byId("trace-benchmark").hidden = true;
   byId("trace-changed-filter").hidden = true;
   mode.hidden = true;
+  for (const option of filter.options) {
+    if (["match", "review", "missing"].includes(option.value)) {
+      option.hidden = rank;
+      option.disabled = rank;
+    }
+  }
   clearPreview();
   statementList.hidden = true;
   hitList.replaceChildren();
@@ -384,17 +460,24 @@ byId("trace-form").addEventListener("submit", async (event) => {
     }
     if (!evidence.length) throw new Error("所选证据中没有识别到可比对的文字。");
     progress.textContent = `正在比对 ${statements.length} 条文书内容和 ${evidence.length} 条 OCR 文本。`;
-    const response = await requestJson(compare ? "../api/trace/benchmark" : "../api/trace/compare", {
+    const endpoint = rank ? "ranking" : compare ? "benchmark" : "compare";
+    const response = await requestJson(`../api/trace/${endpoint}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         statements: statements.map(({ text }) => ({ text })),
-        evidence: evidence.map(({ text, source, page, order, file, line, indexes, boxes }) => compare
+        evidence: evidence.map(({ text, source, page, order, file, line, indexes, boxes }) => (compare || rank)
           ? { text, source, page, order, filename: file, line, line_indexes: indexes, boxes }
           : { text, source, page, order }),
       }),
     });
-    results = compare ? showBenchmark(response) : response;
+    if (rank) {
+      rankings = response;
+      changed = new Set(response.statements.flatMap((item, index) => item.changed ? [index] : []));
+      byId("trace-changed-filter").hidden = false;
+    } else {
+      results = compare ? showBenchmark(response) : response;
+    }
     progress.textContent = "比对完成。";
     filter.value = "all";
     showSummary();
@@ -404,7 +487,7 @@ byId("trace-form").addEventListener("submit", async (event) => {
     setError(error.message || "无法完成比对。");
   } finally {
     for (const control of inputControls) control.disabled = false;
-    filter.disabled = !results.length;
+    filter.disabled = !rankings && !results.length;
   }
 });
 

@@ -6,7 +6,7 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from hashlib import sha256
 from os import environ
@@ -22,6 +22,14 @@ from starlette.concurrency import run_in_threadpool
 
 from web.semantic import Sentence, get_encoder
 from web.trace_index import SEMANTIC_LIMIT, SEMANTIC_THRESHOLD, EvidenceVectorIndex
+from web.trace_ranking import (
+    DISPLAY_LIMIT,
+    RANKING_DEPTH,
+    BM25Index,
+    RankedEvidence,
+    StatementRanking,
+    compare_rankings,
+)
 
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_STATEMENTS = 500
@@ -86,6 +94,14 @@ class TraceComparison:
     index_reused: bool
     index_size: int
     changed_statement_indexes: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class TraceRanking:
+    statements: list[StatementRanking]
+    index_reused: bool
+    index_size: int
+    top_k: int = DISPLAY_LIMIT
 
 
 @dataclass(frozen=True)
@@ -332,42 +348,55 @@ def _model_digest(files: tuple[tuple[Path, int, int], ...]) -> str:
     return digest.hexdigest()
 
 
-def _benchmark(data: TraceInput) -> TraceComparison:
+def _index_encoder() -> tuple[str, Callable[[list[str]], list[list[float]]]]:
     configured = environ.get("DOCLING_WEB_EMBEDDING_DIR")
     if not configured:
         raise HTTPException(status_code=503, detail="请先配置本地 Embedding 模型。")
-    root = Path(
+    model = Path(configured).expanduser()
+    files = []
+    for name in (
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "model.safetensors",
+    ):
+        path = model / name
+        if name == "tokenizer_config.json" and not path.exists():
+            continue
+        info = path.stat()
+        files.append((path, info.st_size, info.st_mtime_ns))
+    version = _model_digest(tuple(files))
+    encoder = get_encoder(model)
+
+    def encode(texts: list[str]) -> list[list[float]]:
+        return encoder.encode(
+            [Sentence(i, (), 0, text) for i, text in enumerate(texts)]
+        )
+
+    return version, encode
+
+
+def _index_root() -> Path:
+    return Path(
         environ.get("DOCLING_WEB_TRACE_INDEX_DIR", "~/.cache/docling/trace-qdrant")
     ).expanduser()
-    model = Path(configured).expanduser()
+
+
+def _usable_evidence(data: TraceInput) -> list[int]:
     evidence_indexes = [
         index for index, item in enumerate(data.evidence) if _normalized(item.text)
     ]
     if not evidence_indexes:
         raise HTTPException(status_code=422, detail="没有可用于生成向量的证据文本。")
+    return evidence_indexes
+
+
+def _benchmark(data: TraceInput) -> TraceComparison:
+    evidence_indexes = _usable_evidence(data)
 
     with processing:
         try:
-            files = []
-            for name in (
-                "config.json",
-                "tokenizer.json",
-                "tokenizer_config.json",
-                "model.safetensors",
-            ):
-                path = model / name
-                if name == "tokenizer_config.json" and not path.exists():
-                    continue
-                info = path.stat()
-                files.append((path, info.st_size, info.st_mtime_ns))
-            version = _model_digest(tuple(files))
-            encoder = get_encoder(model)
-
-            def encode(texts: list[str]) -> list[list[float]]:
-                return encoder.encode(
-                    [Sentence(i, (), 0, text) for i, text in enumerate(texts)]
-                )
-
+            version, encode = _index_encoder()
             baseline_count = 0
 
             def encode_baseline(texts: list[str]) -> list[list[float]]:
@@ -382,7 +411,7 @@ def _benchmark(data: TraceInput) -> TraceComparison:
             baseline_ms = (perf_counter() - started) * 1000
             started = perf_counter()
             with EvidenceVectorIndex(
-                root, version, [data.evidence[i] for i in evidence_indexes]
+                _index_root(), version, [data.evidence[i] for i in evidence_indexes]
             ) as index:
                 created_count = index.prepare(encode)
                 index_ms = (perf_counter() - started) * 1000
@@ -428,6 +457,46 @@ def _benchmark(data: TraceInput) -> TraceComparison:
     )
 
 
+def _ranking(data: TraceInput) -> TraceRanking:
+    evidence_indexes = _usable_evidence(data)
+    evidence = [data.evidence[index] for index in evidence_indexes]
+    queries = [item.text for item in data.statements]
+    with processing:
+        try:
+            version, encode = _index_encoder()
+            with EvidenceVectorIndex(_index_root(), version, evidence) as index:
+                created_count = index.prepare(encode)
+                dense = index.search(
+                    encode(queries), limit=RANKING_DEPTH, score_threshold=None
+                )
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            logger.warning("Trace ranking comparison failed (%s)", type(exc).__name__)
+            raise HTTPException(
+                status_code=503,
+                detail="无法使用本地 Qdrant 索引。请检查依赖、模型和索引目录。",
+            ) from exc
+
+    ranked = compare_rankings(
+        queries, dense, BM25Index([item.text for item in evidence])
+    )
+
+    def restore(hit: RankedEvidence) -> RankedEvidence:
+        return replace(hit, evidence_index=evidence_indexes[hit.evidence_index])
+
+    return TraceRanking(
+        [
+            StatementRanking(
+                [restore(hit) for hit in item.vector],
+                [restore(hit) for hit in item.hybrid],
+                item.changed,
+            )
+            for item in ranked
+        ],
+        created_count == 0,
+        len(evidence),
+    )
+
+
 async def _read_input(request: Request) -> TraceInput:
     body = bytearray()
     async for block in request.stream():
@@ -453,3 +522,8 @@ async def compare_statement_sources(request: Request) -> list[TraceResult]:
 @router.post("/benchmark")
 async def benchmark_statement_sources(request: Request) -> TraceComparison:
     return await run_in_threadpool(_benchmark, await _read_input(request))
+
+
+@router.post("/ranking")
+async def compare_retrieval_rankings(request: Request) -> TraceRanking:
+    return await run_in_threadpool(_ranking, await _read_input(request))

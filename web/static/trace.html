@@ -42,7 +42,8 @@
         </label>
         <div class="trace-submit">
           <button id="trace-start" type="submit" class="primary">开始比对</button>
-          <button id="trace-compare" type="submit" class="text-button">对比两种检索</button>
+          <button id="trace-compare" type="submit" class="text-button">对比检索耗时</button>
+          <button id="trace-compare-ranking" type="submit" class="text-button">对比向量与混合排序</button>
         </div>
       </form>
       <p id="trace-progress" class="trace-progress hint" role="status"></p>
@@ -91,6 +92,16 @@
           <p id="trace-source-empty" class="trace-empty">选择左侧条目以查看原文和出处。</p>
           <div id="trace-sources" class="trace-sources" hidden>
             <ol id="trace-hits" class="trace-hits" aria-label="候选证据"></ol>
+            <div id="trace-rankings" class="trace-rankings" hidden>
+              <section aria-labelledby="trace-vector-title">
+                <h3 id="trace-vector-title">纯向量</h3>
+                <ol id="trace-vector-hits" class="trace-hits"></ol>
+              </section>
+              <section aria-labelledby="trace-hybrid-title">
+                <h3 id="trace-hybrid-title">向量 + BM25</h3>
+                <ol id="trace-hybrid-hits" class="trace-hits"></ol>
+              </section>
+            </div>
             <div id="trace-location" class="trace-location" hidden>
               <p id="trace-caption" class="trace-caption"></p>
               <div id="trace-preview" class="trace-preview" tabindex="0" aria-label="原页预览" hidden>

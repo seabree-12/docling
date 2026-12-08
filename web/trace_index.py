@@ -69,7 +69,13 @@ class EvidenceVectorIndex:
             )
         return size
 
-    def search(self, vectors: list[list[float]]) -> list[dict[int, float]]:
+    def search(
+        self,
+        vectors: list[list[float]],
+        *,
+        limit: int = SEMANTIC_LIMIT,
+        score_threshold: float | None = SEMANTIC_THRESHOLD,
+    ) -> list[dict[int, float]]:
         from qdrant_client import models
 
         batches = self.client.query_batch_points(
@@ -77,9 +83,8 @@ class EvidenceVectorIndex:
             requests=[
                 models.QueryRequest(
                     query=vector,
-                    limit=SEMANTIC_LIMIT,
-                    score_threshold=SEMANTIC_THRESHOLD,
-                    params=models.SearchParams(exact=True),
+                    limit=limit,
+                    score_threshold=score_threshold,
                     with_payload=False,
                 )
                 for vector in vectors
