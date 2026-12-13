@@ -42,6 +42,7 @@ class PagePreview:
     height: int
     image: str
     chunks: tuple[int, ...]
+    regions: tuple["SentenceRegion", ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,12 @@ class Bounds:
             max(self.right, other.right),
             max(self.bottom, other.bottom),
         )
+
+
+@dataclass(frozen=True)
+class SentenceRegion:
+    sentence: int
+    boxes: tuple[Bounds, ...]
 
 
 @dataclass(frozen=True)
@@ -245,7 +252,11 @@ def _draw_frames(
 
 
 def preview_pdf(
-    pdf_data: bytes, sentences: list[Sentence], chunks: list[Chunk]
+    pdf_data: bytes,
+    sentences: list[Sentence],
+    chunks: list[Chunk],
+    *,
+    editable: bool = False,
 ) -> list[PagePreview]:
     """Render a LibreOffice PDF with frames in the same page coordinates."""
     with open_pdf(BytesIO(pdf_data)) as pdf:
@@ -253,12 +264,27 @@ def preview_pdf(
             raise LayoutError(f"原版式预览最多支持 {MAX_LAYOUT_PAGES} 页。")
         if not len(pdf):
             raise LayoutError("未生成可预览的 Word 页面。")
+        targets = (
+            [
+                Chunk(item.id, item.id, item.id, item.headings, item.text)
+                for item in sentences
+            ]
+            if editable
+            else chunks
+        )
         text, glyphs = _read_layout(pdf, visual_order=True)
         try:
-            frames = _locate_chunks(text, glyphs, sentences, chunks)
+            frames = _locate_chunks(text, glyphs, sentences, targets)
         except LayoutError:
+            del text, glyphs
             text, glyphs = _read_layout(pdf, visual_order=False)
-            frames = _locate_chunks(text, glyphs, sentences, chunks)
+            frames = _locate_chunks(text, glyphs, sentences, targets)
+        if (
+            editable
+            and sum(len(rows) for page in frames.values() for rows in page.values())
+            > 25_000
+        ):
+            raise LayoutError("可编辑的原文区域过多。已切换至文字视图。")
         previews: list[PagePreview] = []
         total_bytes = 0
         for index in range(len(pdf)):
@@ -270,7 +296,25 @@ def preview_pdf(
                 image = bitmap.to_pil().convert("RGB")
             with image, BytesIO() as buffer:
                 page_frames = frames.get(index, {})
-                _draw_frames(ImageDraw.Draw(image), page_frames, image.width)
+                regions = None
+                if editable:
+                    regions = tuple(
+                        SentenceRegion(
+                            sentence,
+                            tuple(
+                                Bounds(
+                                    box.left * PAGE_SCALE / image.width,
+                                    box.top * PAGE_SCALE / image.height,
+                                    box.right * PAGE_SCALE / image.width,
+                                    box.bottom * PAGE_SCALE / image.height,
+                                )
+                                for _, box in sorted(rows.items())
+                            ),
+                        )
+                        for sentence, rows in page_frames.items()
+                    )
+                else:
+                    _draw_frames(ImageDraw.Draw(image), page_frames, image.width)
                 image.save(buffer, format="PNG")
                 total_bytes += buffer.tell()
                 if total_bytes > MAX_LAYOUT_BYTES:
@@ -281,7 +325,8 @@ def preview_pdf(
                         image.width,
                         image.height,
                         b64encode(buffer.getbuffer()).decode("ascii"),
-                        tuple(page_frames),
+                        () if editable else tuple(page_frames),
+                        regions,
                     )
                 )
         return previews

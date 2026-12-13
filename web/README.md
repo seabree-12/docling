@@ -136,6 +136,19 @@ curl --fail-with-body --noproxy 127.0.0.1 \
 
 要同时取得网页使用的带框页面，在 URL 末尾加上 `&include_layout=true`，并在启动服务时启用 `DOCLING_WEB_ENABLE_WORD_LAYOUT=1`。成功时，`pages` 中每项包含页码 `page`、图片尺寸 `width` 和 `height`、页内分片编号 `chunks`，以及 Base64 编码的 PNG `image`。渲染或定位失败时，`layout_error` 说明原因，文本分片仍会返回。
 
+## Word 分片校对
+
+在工作台顶部打开「Word 分片校对」，或访问 <http://127.0.0.1:5003/workspace/word-review.html>。沿用语义分片的本地模型、Word 预览配置和溯源页的 `qdrant-client>=1.10,<2` 依赖。
+
+1. 上传 Word 并点击「打开文档」。第一次打开使用自动分片。再次上传原文件可恢复上次保存的校对结果。
+2. 在原文或右侧列表选中分片，点击「删除选中分片」或「调整选中分片」。也可点击「从原文选句」，依次点选起止句，预览后生成新分片。选择范围可跨段、跨页。启用「仅看未分片」可定位待补的语句。原版式无法定位时可切换到「原文句子」。
+3. 点击「保存校对结果」。同一模型下复用正文相同的分片向量，只计算新增或修改的正文。每次保存最多 500 个分片，每片最多 12,000 字。模型更换后，重新保存即可为当前分片建立新向量。
+4. 点击「用校对结果溯源」，再添加 OCR 证据。也可下载校对 JSON 后在同一工作台的文书溯源页导入。三种检索方式都读取保存版本的分片和文书向量。旧版本的 JSON 需更新后再导入。
+
+校对版本文件和本地 Qdrant 数据保存在 `DOCLING_WEB_TRACE_INDEX_DIR` 下的 `word-review/`，默认位于 `~/.cache/docling/trace-qdrant/word-review/`。JSON 记录分片正文、句子范围、文档编号和版本；向量保存在本地 Qdrant。
+
+API 使用 `POST /api/semantic/analyze?suffix=.docx&editable=true` 解析 Word。随后向 `POST /api/word-review` 提交 `filename`、返回的 `source_digest` 和 `sentences`、起止句编号数组 `ranges`，以及已有的 `base_revision`。`GET /api/word-review/{document_id}` 读取当前保存版本。溯源的三个接口可用 `review: {document_id, revision}` 代替 `statements`，`evidence` 字段用法不变。
+
 ### 测试
 
 从仓库根目录运行 `python -m unittest web.test_semantic web.test_word_layout` 可以验证拆句、合并、Word 文档提取和页面标注。

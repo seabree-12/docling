@@ -16,6 +16,8 @@ const statementList = byId("trace-statements");
 const hitList = byId("trace-hits");
 const rankingLists = [byId("trace-vector-hits"), byId("trace-hybrid-hits")];
 const preview = byId("trace-preview");
+const reviewedSource = byId("trace-reviewed");
+const reviewFormat = "docling.word-review.v1";
 
 let statements = [];
 let evidence = [];
@@ -26,6 +28,7 @@ let benchmark = null;
 let rankings = null;
 let changed = new Set();
 let loadedFiles = [];
+let linkedReview = null;
 
 function extension(file) {
   return file.name.split(".").pop().toLowerCase();
@@ -90,6 +93,7 @@ function textParts(text, limit = 2400) {
 }
 
 async function readStatement(file) {
+  if (!file && linkedReview) return readReviewed(linkedReview);
   let units;
   const suffix = extension(file);
   if (suffix === "doc" || suffix === "docx") {
@@ -98,20 +102,54 @@ async function readStatement(file) {
     units = result.sentences;
   } else if (suffix === "json") {
     const result = JSON.parse(await importedText(file));
+    if (result.format === reviewFormat) {
+      const saved = await loadReview(result.document_id);
+      if (saved.revision !== result.revision) throw new Error("校对结果已有新版本。请从校对页重新打开溯源或下载新版本。");
+      return readReviewed(saved);
+    }
     units = result.sentences ?? result.chunks ?? result.texts;
     if (!Array.isArray(units)) throw new Error("文书 JSON 中没有可用的 sentences、chunks 或 texts。");
   } else {
     units = sourceTextLines(await importedText(file)).flatMap(({ text }) =>
       text.split(/(?<=[。！？!?])\s*/u).map((sentence) => ({ text: sentence })));
   }
-  return units.flatMap((unit) => {
+  const entries = units.flatMap((unit) => {
     if (!unit || typeof unit.text !== "string") return [];
     return textParts(unit.text).map((text) => ({
       text,
       section: Array.isArray(unit.headings) ? unit.headings.filter((heading) => typeof heading === "string").join(" / ") : "",
     }));
   });
+  return { entries, review: null };
 }
+
+async function loadReview(id) {
+  if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) throw new Error("校对文档编号无效。");
+  return requestJson(`../api/word-review/${id}`);
+}
+
+function readReviewed(saved) {
+  return {
+    entries: saved.chunks.map((chunk) => ({ text: chunk.text, section: chunk.headings.join(" / ") })),
+    review: { document_id: saved.document_id, revision: saved.revision },
+    name: saved.filename,
+  };
+}
+
+async function preloadReview() {
+  const id = new URLSearchParams(window.location.search).get("review");
+  if (!id) return;
+  try {
+    linkedReview = await loadReview(id);
+    statementInput.required = false;
+    reviewedSource.textContent = `已载入校对文书：${linkedReview.filename} · ${linkedReview.chunks.length} 个分片`;
+    reviewedSource.hidden = false;
+  } catch (error) {
+    setError(error.message);
+  }
+}
+
+void preloadReview();
 
 function addEvidence(record) {
   if (evidence.length >= maxEvidence) throw new Error(`单次最多支持 ${maxEvidence} 条证据文本。`);
@@ -410,7 +448,7 @@ function showBenchmark(result) {
 byId("trace-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const files = [...evidenceInput.files];
-  if (!statementInput.files[0] || !files.length) return;
+  if ((!statementInput.files[0] && !linkedReview) || !files.length) return;
   if (files.length > 30) {
     setError("单次最多导入 30 个证据文件。请分批处理。");
     return;
@@ -446,7 +484,10 @@ byId("trace-form").addEventListener("submit", async (event) => {
   byId("trace-selected").textContent = "";
   try {
     progress.textContent = "正在读取文书。";
-    statements = await readStatement(statementInput.files[0]);
+    const source = await readStatement(statementInput.files[0]);
+    statements = source.entries;
+    reviewedSource.hidden = !source.review;
+    if (source.review) reviewedSource.textContent = `校对文书：${source.name} · ${statements.length} 个分片 · 复用已保存文书向量`;
     if (!statements.length || statements.length > maxStatements) throw new Error(`单次需包含 1–${maxStatements} 条文书内容。`);
     if (loadedFiles.length !== files.length || !files.every((file, index) => file === loadedFiles[index])) {
       loadedFiles = [];
@@ -465,7 +506,7 @@ byId("trace-form").addEventListener("submit", async (event) => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        statements: statements.map(({ text }) => ({ text })),
+        ...(source.review ? { review: source.review } : { statements: statements.map(({ text }) => ({ text })) }),
         evidence: evidence.map(({ text, source, page, order, file, line, indexes, boxes }) => (compare || rank)
           ? { text, source, page, order, filename: file, line, line_indexes: indexes, boxes }
           : { text, source, page, order }),

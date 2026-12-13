@@ -51,6 +51,21 @@ def sample_pdf(*, reorder_fonts: bool = False) -> bytes:
 
 
 class WordLayoutTests(TestCase):
+    def test_editable_preview_identifies_sentences_in_each_original_page(self) -> None:
+        sentences = [
+            Sentence(1, (), 0, "First sentence."),
+            Sentence(2, (), 0, "Second sentence."),
+            Sentence(3, (), 0, "Third sentence."),
+            Sentence(4, (), 0, "Fourth sentence."),
+        ]
+        pages = preview_pdf(sample_pdf(), sentences, [], editable=True)
+        first, second = pages
+        assert first.regions is not None and second.regions is not None
+        self.assertEqual([item.sentence for item in first.regions], [1, 2])
+        self.assertEqual([item.sentence for item in second.regions], [3, 4])
+        self.assertLess(first.regions[0].boxes[0].right, first.regions[1].boxes[0].left)
+        self.assertEqual(first.chunks, ())
+
     def test_frame_follows_glyph_positions_when_font_runs_are_reordered(self) -> None:
         text = "First sentence. Second sentence."
         pages = preview_pdf(

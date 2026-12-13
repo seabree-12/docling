@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>Word 分片校对 · Docling</title>
+    <link rel="stylesheet" href="./workspace.css">
+    <link rel="stylesheet" href="./word-review.css">
+    <script src="./word-review.js" defer></script>
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="header-inner">
+        <a class="brand" href="./" aria-label="Docling 文档工作台"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>Docling</a>
+        <nav class="header-tools" aria-label="工作台">
+          <a class="text-button nav-link" href="./semantic.html">语义分片</a>
+          <a class="text-button nav-link" href="./trace.html">文书溯源</a>
+        </nav>
+      </div>
+    </header>
+    <main class="workspace review-workspace">
+      <div class="intro">
+        <h1>Word 分片校对</h1>
+        <p>在原文上调整自动分片，保存后可直接用校对结果溯源。</p>
+      </div>
+      <form id="review-upload" class="panel review-toolbar">
+        <label for="review-file"><strong>Word 文档</strong></label>
+        <input id="review-file" type="file" accept=".doc,.docx" required>
+        <button id="review-open" type="submit" class="primary">打开文档</button>
+        <span id="review-filename" class="hint"></span>
+      </form>
+      <p id="review-status" class="review-status hint" role="status"></p>
+      <p id="review-error" class="error" role="alert" hidden></p>
+
+      <div id="review-app" hidden>
+        <div class="panel review-toolbar review-actions">
+          <strong id="review-count"></strong>
+          <button id="review-undo" type="button" class="text-button">撤销</button>
+          <button id="review-redo" type="button" class="text-button">重做</button>
+          <span class="review-spacer"></span>
+          <button id="review-export" type="button" class="text-button" hidden>下载校对 JSON</button>
+          <a id="review-trace" class="text-button nav-link" hidden>用校对结果溯源</a>
+          <button id="review-save" type="button" class="primary">保存校对结果</button>
+        </div>
+        <div class="review-grid">
+          <section class="panel review-source" aria-labelledby="review-source-title">
+            <div class="review-heading">
+              <h2 id="review-source-title">Word 原文</h2>
+              <div class="review-controls">
+                <label for="review-view" class="hint">视图</label>
+                <select id="review-view"><option value="layout">Word 原版式</option><option value="text">原文句子</option></select>
+                <button id="review-prev" class="text-button" type="button" aria-label="上一页">‹</button>
+                <span id="review-page" class="hint"></span>
+                <button id="review-next" class="text-button" type="button" aria-label="下一页">›</button>
+              </div>
+            </div>
+            <div id="review-paper" class="review-paper"></div>
+          </section>
+          <section class="panel review-side" aria-labelledby="review-list-title">
+            <div class="review-heading">
+              <h2 id="review-list-title">分片</h2>
+              <label class="review-filter"><input id="review-gaps" type="checkbox">仅看未分片</label>
+            </div>
+            <div class="review-selection">
+              <p id="review-guide" class="hint"></p>
+              <p id="review-picked" class="review-picked" hidden></p>
+              <div class="review-controls">
+                <button id="review-pick" class="text-button" type="button">从原文选句</button>
+                <button id="review-confirm" class="primary" type="button" hidden>生成新分片</button>
+                <button id="review-adjust" class="text-button" type="button" disabled>调整选中分片</button>
+                <button id="review-delete" class="text-button review-delete" type="button" disabled>删除选中分片</button>
+              </div>
+            </div>
+            <ol id="review-list" class="review-list"></ol>
+          </section>
+        </div>
+      </div>
+    </main>
+  </body>
+</html>

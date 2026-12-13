@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 import logging
+from hashlib import sha256
 from io import BytesIO
 from os import environ
 from pathlib import Path
@@ -26,6 +27,7 @@ from web.semantic import (
     read_word,
 )
 from web.word_layout import LayoutError, PagePreview, preview_pdf
+from web.word_review import MAX_REVIEW_SENTENCES, document_id
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/semantic")
@@ -40,6 +42,8 @@ class Analysis(BaseModel):
     chunks: list[Chunk]
     pages: list[PagePreview] | None = None
     layout_error: str | None = None
+    document_id: str | None = None
+    source_digest: str | None = None
 
 
 class Availability(BaseModel):
@@ -77,6 +81,7 @@ def _process(
     threshold: float,
     max_chars: int,
     include_layout: bool,
+    editable: bool = False,
 ) -> Analysis:
     with processing:
         try:
@@ -91,6 +96,11 @@ def _process(
             )
             raise HTTPException(status_code=422, detail=detail) from exc
 
+        if editable and not 0 < len(sentences) <= MAX_REVIEW_SENTENCES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"校对文档需包含 1 至 {MAX_REVIEW_SENTENCES} 个语句。",
+            )
         try:
             vectors = get_encoder(model_dir).encode(sentences)
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
@@ -98,6 +108,7 @@ def _process(
             raise HTTPException(
                 status_code=503, detail="本地语义模型加载或计算失败。请检查服务日志。"
             ) from exc
+        source_digest = sha256(data).hexdigest() if editable else None
         result = Analysis(
             model="multilingual-e5-small",
             threshold=threshold,
@@ -106,8 +117,12 @@ def _process(
             chunks=merge_sentences(
                 sentences, vectors, threshold=threshold, max_chars=max_chars
             ),
+            document_id=document_id(source_digest, sentences)
+            if source_digest
+            else None,
+            source_digest=source_digest,
         )
-        if include_layout:
+        if include_layout or editable:
             if environ.get("DOCLING_WEB_ENABLE_WORD_LAYOUT") != "1":
                 result.layout_error = "此服务尚未启用 Word 原版式预览。"
                 return result
@@ -119,7 +134,9 @@ def _process(
                     timeout_s=45,
                     max_output_bytes=32 * 1024 * 1024,
                 )
-                result.pages = preview_pdf(pdf.getvalue(), sentences, result.chunks)
+                result.pages = preview_pdf(
+                    pdf.getvalue(), sentences, result.chunks, editable=editable
+                )
             except LayoutError as exc:
                 result.layout_error = str(exc)
             except (ImportError, OSError, RuntimeError, SubprocessError) as exc:
@@ -137,6 +154,7 @@ async def analyze_word(
     threshold: float = Query(default=0.84, ge=0.70, le=0.98),
     max_chars: int = Query(default=600, ge=50, le=2_000),
     include_layout: bool = False,
+    editable: bool = False,
 ) -> Analysis:
     if suffix == ".doc" and not _allow_legacy():
         raise HTTPException(
@@ -156,5 +174,12 @@ async def analyze_word(
     if not body:
         raise HTTPException(status_code=422, detail="文件为空。")
     return await run_in_threadpool(
-        _process, bytes(body), suffix, model_dir, threshold, max_chars, include_layout
+        _process,
+        bytes(body),
+        suffix,
+        model_dir,
+        threshold,
+        max_chars,
+        include_layout,
+        editable,
     )

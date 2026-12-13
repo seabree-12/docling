@@ -19,6 +19,7 @@
         <nav class="header-tools" aria-label="工作台">
           <a class="text-button nav-link" href="./">文档转换</a>
           <a class="text-button nav-link" href="./ocr.html">OCR 对照</a>
+          <a class="text-button nav-link" href="./word-review.html">Word 分片校对</a>
         </nav>
       </div>
     </header>
@@ -33,7 +34,8 @@
         <label class="trace-input">
           <strong>文书</strong>
           <input id="trace-statement" type="file" accept=".doc,.docx,.json,.txt,.md" required>
-          <span class="hint">Word、语义分片 JSON 或文本</span>
+          <span class="hint">Word、语义分片 JSON、校对 JSON 或文本</span>
+          <span id="trace-reviewed" class="hint" hidden></span>
         </label>
         <label class="trace-input">
           <strong>OCR 证据</strong>

@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from web.ocr_review import router as ocr_router
 from web.semantic_api import router as semantic_router
 from web.trace_review import router as trace_router
+from web.word_review_api import router as word_review_router
 
 
 def create_workspace() -> FastAPI:
@@ -18,6 +19,7 @@ def create_workspace() -> FastAPI:
     app.include_router(ocr_router)
     app.include_router(semantic_router)
     app.include_router(trace_router)
+    app.include_router(word_review_router)
     assets = Path(__file__).resolve().parent / "static"
     app.mount("/workspace", StaticFiles(directory=assets, html=True), name="workspace")
     return app

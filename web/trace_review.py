@@ -13,11 +13,11 @@ from os import environ
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
-from typing import Literal
+from typing import Literal, NoReturn
 
 import numpy
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field, FiniteFloat, ValidationError
+from pydantic import BaseModel, Field, FiniteFloat, TypeAdapter, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from web.semantic import Sentence, get_encoder
@@ -30,6 +30,7 @@ from web.trace_ranking import (
     StatementRanking,
     compare_rankings,
 )
+from web.word_review import ReviewConflict, ReviewRef, ReviewStore, SavedReview
 
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_STATEMENTS = 500
@@ -63,6 +64,14 @@ class EvidenceText(StatementText):
 class TraceInput(BaseModel):
     statements: list[StatementText] = Field(min_length=1, max_length=MAX_STATEMENTS)
     evidence: list[EvidenceText] = Field(min_length=1, max_length=MAX_EVIDENCE)
+
+
+class ReviewedTraceInput(BaseModel):
+    review: ReviewRef
+    evidence: list[EvidenceText] = Field(min_length=1, max_length=MAX_EVIDENCE)
+
+
+TRACE_INPUT = TypeAdapter(ReviewedTraceInput | TraceInput)
 
 
 @dataclass(frozen=True)
@@ -243,6 +252,7 @@ def compare_text(
     *,
     encode: Callable[[list[str]], list[list[float]] | None] | None = None,
     search: Callable[[list[str]], list[dict[int, float]]] | None = None,
+    query_vectors: dict[str, list[float]] | None = None,
 ) -> list[TraceResult]:
     windows = _windows(evidence)
     postings: dict[str, list[int]] = defaultdict(list)
@@ -283,14 +293,26 @@ def compare_text(
         matches_by_query = search(query_texts)
     else:
         assert encode is not None
-        vectors = encode(query_texts + [windows[index].text for index in singles])
+        evidence_texts = [windows[index].text for index in singles]
+        if query_vectors is None:
+            vectors = encode(query_texts + evidence_texts)
+            query_count = len(unresolved)
+        else:
+            vectors = encode(evidence_texts)
+            query_count = 0
         if vectors is None:
             return results
         array = numpy.asarray(vectors, dtype=numpy.float32)
-        query_vectors = array[: len(unresolved)]
-        evidence_vectors = array[len(unresolved) :]
+        queries_array = (
+            array[:query_count]
+            if query_vectors is None
+            else numpy.asarray(
+                [query_vectors[text] for text in query_texts], dtype=numpy.float32
+            )
+        )
+        evidence_vectors = array[query_count:]
         matches_by_query = []
-        for vector in query_vectors:
+        for vector in queries_array:
             scores = evidence_vectors @ vector
             best = numpy.argsort(-scores, kind="stable")[:SEMANTIC_LIMIT]
             matches_by_query.append(
@@ -332,8 +354,19 @@ def _encode(texts: list[str]) -> list[list[float]] | None:
         return None
 
 
-def _compare(data: TraceInput) -> list[TraceResult]:
+def _compare(data: TraceInput, review: SavedReview | None = None) -> list[TraceResult]:
     with processing:
+        if review is not None:
+            try:
+                version, encode = _index_encoder()
+                return compare_text(
+                    data.statements,
+                    data.evidence,
+                    encode=encode,
+                    query_vectors=_review_vectors(review, version),
+                )
+            except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                _index_error(exc)
         return compare_text(data.statements, data.evidence, encode=_encode)
 
 
@@ -382,6 +415,25 @@ def _index_root() -> Path:
     ).expanduser()
 
 
+def review_store() -> ReviewStore:
+    return ReviewStore(_index_root() / "word-review")
+
+
+def _review_vectors(
+    review: SavedReview | None, version: str
+) -> dict[str, list[float]] | None:
+    return review_store().vectors(review, version) if review is not None else None
+
+
+def _index_error(exc: Exception) -> NoReturn:
+    if isinstance(exc, ReviewConflict):
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    logger.warning("Trace vector index failed (%s)", type(exc).__name__)
+    raise HTTPException(
+        status_code=503, detail="无法使用本地 Qdrant 索引。请检查依赖、模型和索引目录。"
+    ) from exc
+
+
 def _usable_evidence(data: TraceInput) -> list[int]:
     evidence_indexes = [
         index for index, item in enumerate(data.evidence) if _normalized(item.text)
@@ -391,12 +443,13 @@ def _usable_evidence(data: TraceInput) -> list[int]:
     return evidence_indexes
 
 
-def _benchmark(data: TraceInput) -> TraceComparison:
+def _benchmark(data: TraceInput, review: SavedReview | None = None) -> TraceComparison:
     evidence_indexes = _usable_evidence(data)
 
     with processing:
         try:
             version, encode = _index_encoder()
+            saved_vectors = _review_vectors(review, version)
             baseline_count = 0
 
             def encode_baseline(texts: list[str]) -> list[list[float]]:
@@ -406,7 +459,10 @@ def _benchmark(data: TraceInput) -> TraceComparison:
 
             started = perf_counter()
             baseline = compare_text(
-                data.statements, data.evidence, encode=encode_baseline
+                data.statements,
+                data.evidence,
+                encode=encode_baseline,
+                query_vectors=saved_vectors,
             )
             baseline_ms = (perf_counter() - started) * 1000
             started = perf_counter()
@@ -419,26 +475,24 @@ def _benchmark(data: TraceInput) -> TraceComparison:
 
                 def search(texts: list[str]) -> list[dict[int, float]]:
                     nonlocal query_count
-                    query_count += len(texts)
+                    if saved_vectors is None:
+                        query_count += len(texts)
+                        queries = encode(texts)
+                    else:
+                        queries = [saved_vectors[text] for text in texts]
                     return [
                         {
                             evidence_indexes[point]: score
                             for point, score in matches.items()
                         }
-                        for matches in index.search(encode(texts))
+                        for matches in index.search(queries)
                     ]
 
                 started = perf_counter()
                 indexed = compare_text(data.statements, data.evidence, search=search)
                 indexed_ms = (perf_counter() - started) * 1000
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
-            logger.warning(
-                "Persistent trace comparison failed (%s)", type(exc).__name__
-            )
-            raise HTTPException(
-                status_code=503,
-                detail="无法使用本地 Qdrant 索引。请检查依赖、模型和索引目录。",
-            ) from exc
+            _index_error(exc)
 
     baseline_evidence = len(evidence_indexes) if baseline_count else 0
     return TraceComparison(
@@ -457,24 +511,26 @@ def _benchmark(data: TraceInput) -> TraceComparison:
     )
 
 
-def _ranking(data: TraceInput) -> TraceRanking:
+def _ranking(data: TraceInput, review: SavedReview | None = None) -> TraceRanking:
     evidence_indexes = _usable_evidence(data)
     evidence = [data.evidence[index] for index in evidence_indexes]
     queries = [item.text for item in data.statements]
     with processing:
         try:
             version, encode = _index_encoder()
+            saved_vectors = _review_vectors(review, version)
+            query_vectors = (
+                encode(queries)
+                if saved_vectors is None
+                else [saved_vectors[text] for text in queries]
+            )
             with EvidenceVectorIndex(_index_root(), version, evidence) as index:
                 created_count = index.prepare(encode)
                 dense = index.search(
-                    encode(queries), limit=RANKING_DEPTH, score_threshold=None
+                    query_vectors, limit=RANKING_DEPTH, score_threshold=None
                 )
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
-            logger.warning("Trace ranking comparison failed (%s)", type(exc).__name__)
-            raise HTTPException(
-                status_code=503,
-                detail="无法使用本地 Qdrant 索引。请检查依赖、模型和索引目录。",
-            ) from exc
+            _index_error(exc)
 
     ranked = compare_rankings(
         queries, dense, BM25Index([item.text for item in evidence])
@@ -497,7 +553,26 @@ def _ranking(data: TraceInput) -> TraceRanking:
     )
 
 
-async def _read_input(request: Request) -> TraceInput:
+def _resolve_input(
+    data: TraceInput | ReviewedTraceInput,
+) -> tuple[TraceInput, SavedReview | None]:
+    if not isinstance(data, ReviewedTraceInput):
+        return data, None
+    review = review_store().load(data.review.document_id)
+    if review is None or review.revision != data.review.revision:
+        raise HTTPException(
+            status_code=409,
+            detail="校对版本已更新或不在此工作台。请从校对页重新打开溯源。",
+        )
+    if not review.chunks:
+        raise HTTPException(status_code=422, detail="此校对版本没有分片。")
+    statements = [
+        StatementText.model_construct(text=chunk.text) for chunk in review.chunks
+    ]
+    return TraceInput(statements=statements, evidence=data.evidence), review
+
+
+async def _read_input(request: Request) -> tuple[TraceInput, SavedReview | None]:
     body = bytearray()
     async for block in request.stream():
         if len(body) + len(block) > MAX_REQUEST_BYTES:
@@ -506,24 +581,25 @@ async def _read_input(request: Request) -> TraceInput:
             )
         body.extend(block)
     try:
-        return TraceInput.model_validate_json(body)
+        data = TRACE_INPUT.validate_json(body)
     except ValidationError as exc:
         raise HTTPException(
             status_code=422,
             detail="请提供有效的文书条目和证据文本。单次最多 500 条文书内容和 3500 条证据文本。",
         ) from exc
+    return await run_in_threadpool(_resolve_input, data)
 
 
 @router.post("/compare")
 async def compare_statement_sources(request: Request) -> list[TraceResult]:
-    return await run_in_threadpool(_compare, await _read_input(request))
+    return await run_in_threadpool(_compare, *(await _read_input(request)))
 
 
 @router.post("/benchmark")
 async def benchmark_statement_sources(request: Request) -> TraceComparison:
-    return await run_in_threadpool(_benchmark, await _read_input(request))
+    return await run_in_threadpool(_benchmark, *(await _read_input(request)))
 
 
 @router.post("/ranking")
 async def compare_retrieval_rankings(request: Request) -> TraceRanking:
-    return await run_in_threadpool(_ranking, await _read_input(request))
+    return await run_in_threadpool(_ranking, *(await _read_input(request)))
