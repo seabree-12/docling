@@ -17,7 +17,14 @@ from typing import Literal, NoReturn
 
 import numpy
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field, FiniteFloat, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    Field,
+    FiniteFloat,
+    PrivateAttr,
+    TypeAdapter,
+    ValidationError,
+)
 from starlette.concurrency import run_in_threadpool
 
 from web.semantic import Sentence, get_encoder
@@ -61,7 +68,16 @@ class EvidenceText(StatementText):
     )
 
 
+class OcrTraceInput(BaseModel):
+    ocr_review: ReviewRef
+    review: ReviewRef | None = None
+    statements: list[StatementText] | None = Field(
+        default=None, min_length=1, max_length=MAX_STATEMENTS
+    )
+
+
 class TraceInput(BaseModel):
+    _ocr_review: ReviewRef | None = PrivateAttr(default=None)
     statements: list[StatementText] = Field(min_length=1, max_length=MAX_STATEMENTS)
     evidence: list[EvidenceText] = Field(min_length=1, max_length=MAX_EVIDENCE)
 
@@ -71,7 +87,7 @@ class ReviewedTraceInput(BaseModel):
     evidence: list[EvidenceText] = Field(min_length=1, max_length=MAX_EVIDENCE)
 
 
-TRACE_INPUT = TypeAdapter(ReviewedTraceInput | TraceInput)
+TRACE_INPUT = TypeAdapter(OcrTraceInput | ReviewedTraceInput | TraceInput)
 
 
 @dataclass(frozen=True)
@@ -356,6 +372,27 @@ def _encode(texts: list[str]) -> list[list[float]] | None:
 
 def _compare(data: TraceInput, review: SavedReview | None = None) -> list[TraceResult]:
     with processing:
+        if data._ocr_review is not None:
+            try:
+                version, encode = _index_encoder()
+                saved = _review_vectors(review, version)
+                ids = _usable_evidence(data)
+                with _open_index(data, version, ids) as index:
+
+                    def search(texts: list[str]) -> list[dict[int, float]]:
+                        vectors = (
+                            encode(texts)
+                            if saved is None
+                            else [saved[text] for text in texts]
+                        )
+                        return [
+                            {ids[i]: score for i, score in hits.items()}
+                            for hits in index.search(vectors)
+                        ]
+
+                    return compare_text(data.statements, data.evidence, search=search)
+            except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                _index_error(exc)
         if review is not None:
             try:
                 version, encode = _index_encoder()
@@ -443,6 +480,23 @@ def _usable_evidence(data: TraceInput) -> list[int]:
     return evidence_indexes
 
 
+def _open_index(data: TraceInput, version: str, ids: list[int]) -> EvidenceVectorIndex:
+    root = _index_root()
+    ref = data._ocr_review
+    if ref is not None:
+        from web.ocr_edit import load, manifest
+
+        page = load(ref.document_id)
+        if page.revision != ref.revision or page.model_version != version:
+            raise ReviewConflict("OCR 校对版本或模型已变化。请重新保存并打开溯源。")
+        root = manifest(ref.document_id).with_suffix("")
+    index = EvidenceVectorIndex(root, version, [data.evidence[i] for i in ids])
+    if ref is not None and not index.client.collection_exists(index.collection):
+        index.client.close()
+        raise ReviewConflict("校对索引缺失。请重新保存 OCR 校对结果。")
+    return index
+
+
 def _benchmark(data: TraceInput, review: SavedReview | None = None) -> TraceComparison:
     evidence_indexes = _usable_evidence(data)
 
@@ -466,9 +520,7 @@ def _benchmark(data: TraceInput, review: SavedReview | None = None) -> TraceComp
             )
             baseline_ms = (perf_counter() - started) * 1000
             started = perf_counter()
-            with EvidenceVectorIndex(
-                _index_root(), version, [data.evidence[i] for i in evidence_indexes]
-            ) as index:
+            with _open_index(data, version, evidence_indexes) as index:
                 created_count = index.prepare(encode)
                 index_ms = (perf_counter() - started) * 1000
                 query_count = 0
@@ -524,7 +576,7 @@ def _ranking(data: TraceInput, review: SavedReview | None = None) -> TraceRankin
                 if saved_vectors is None
                 else [saved_vectors[text] for text in queries]
             )
-            with EvidenceVectorIndex(_index_root(), version, evidence) as index:
+            with _open_index(data, version, evidence_indexes) as index:
                 created_count = index.prepare(encode)
                 dense = index.search(
                     query_vectors, limit=RANKING_DEPTH, score_threshold=None
@@ -554,8 +606,25 @@ def _ranking(data: TraceInput, review: SavedReview | None = None) -> TraceRankin
 
 
 def _resolve_input(
-    data: TraceInput | ReviewedTraceInput,
+    data: TraceInput | ReviewedTraceInput | OcrTraceInput,
 ) -> tuple[TraceInput, SavedReview | None]:
+    if isinstance(data, OcrTraceInput):
+        from web.ocr_edit import load
+
+        page = load(data.ocr_review.document_id)
+        if page.revision != data.ocr_review.revision:
+            raise HTTPException(409, "OCR 校对结果已更新。请重新打开溯源。")
+        if not page.segments or (data.review is None) == (data.statements is None):
+            raise HTTPException(422, "请提供一份文书和已保存的 OCR 分片。")
+        if data.review is not None:
+            resolved, review = _resolve_input(
+                ReviewedTraceInput(review=data.review, evidence=page.records())
+            )
+        else:
+            resolved = TraceInput(statements=data.statements, evidence=page.records())
+            review = None
+        resolved._ocr_review = data.ocr_review
+        return resolved, review
     if not isinstance(data, ReviewedTraceInput):
         return data, None
     review = review_store().load(data.review.document_id)

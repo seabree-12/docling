@@ -42,13 +42,14 @@ function setStatus(state, text) {
 }
 
 function updateButtons() {
-  const busy = Boolean(currentRequest);
+  const busy = Boolean(currentRequest) || saving;
   previous.disabled = busy || !page || page.page <= 1;
   next.disabled = busy || !page || page.page >= page.page_count;
   copyButton.disabled = busy || !page?.lines.length;
   downloadButton.disabled = busy || !page;
   zoom.disabled = !page;
-  lineDisplay.disabled = busy || !page?.lines.length;
+  lineDisplay.disabled = busy || picking || !page?.lines.length;
+  refreshEditor();
 }
 
 function retainLink(index) {
@@ -80,6 +81,11 @@ function reveal(target, container) {
 }
 
 function chooseLine(index, fromImage) {
+  if (saving || currentRequest) return;
+  if (picking) {
+    toggleBox(index);
+    return;
+  }
   if (selected !== null) {
     for (const button of controls[selected]) button.setAttribute("aria-pressed", "false");
   }
@@ -89,10 +95,11 @@ function chooseLine(index, fromImage) {
   for (const button of controls[index]) button.setAttribute("aria-pressed", "true");
   selectionInfo.textContent = `已选第 ${index + 1} 条 · ${regionsForLine.length} 个识别框`;
   copyButton.textContent = "复制所选";
+  refreshEditor();
   reveal(fromImage ? line : region, fromImage ? textScroll : imageScroll);
 }
 
-function showPage(result) {
+function showPage(result, retainScroll = false) {
   page = result;
   selected = null;
   linked = null;
@@ -154,8 +161,11 @@ function showPage(result) {
   byId("text-empty").textContent = "本页没有识别到文字。";
   byId("text-empty").hidden = page.lines.length > 0;
   textLines.hidden = !page.lines.length;
-  imageScroll.scrollTo(0, 0);
-  textScroll.scrollTo(0, 0);
+  if (!retainScroll) {
+    imageScroll.scrollTo(0, 0);
+    textScroll.scrollTo(0, 0);
+  }
+  markUnassigned();
   setStatus("done", `${shownSegments.length} 条`);
   updateButtons();
 }
@@ -165,6 +175,7 @@ async function recognize(number) {
   currentRequest?.abort();
   currentRequest = null;
   if (cachedPages.has(number)) {
+    resetEditor();
     showPage(cachedPages.get(number));
     return;
   }
@@ -176,10 +187,13 @@ async function recognize(number) {
     const response = await fetch(`../api/ocr/page?page=${number}`, {
       method: "POST", body: file, signal: request.signal,
     });
-    const data = await response.json();
+    let data = await response.json();
     if (request.signal.aborted) return;
     if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "无法识别这个文件。");
+    data = await restorePage(data, request.signal);
+    if (request.signal.aborted) return;
     if (cachedPages.size >= 3) cachedPages.delete(cachedPages.keys().next().value);
+    resetEditor();
     cachedPages.set(number, data);
     showPage(data);
   } catch (error) {
@@ -205,6 +219,8 @@ function chooseFile(candidate) {
     return;
   }
 
+  if (saving || (hasEdits() && !window.confirm("本页校对尚未保存。放弃修改并打开其他文件？"))) return;
+  resetEditor();
   file = candidate;
   page = null;
   selected = null;
@@ -276,7 +292,7 @@ copyButton.addEventListener("click", async () => {
 
 downloadButton.addEventListener("click", () => {
   if (!page) return;
-  const data = new Blob([JSON.stringify({ ...page, filename: file.name })], { type: "application/json" });
+  const data = new Blob([JSON.stringify({ ...page, filename: page.filename ?? file.name })], { type: "application/json" });
   const source = URL.createObjectURL(data);
   const link = document.createElement("a");
   link.href = source;

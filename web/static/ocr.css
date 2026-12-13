@@ -39,3 +39,11 @@
   .ocr-pane { min-height: 0; }
   .ocr-image-scroll, .ocr-text-scroll { height: clamp(220px, 42vh, 520px); }
 }
+.edit-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 14px; margin-bottom: 14px; }
+.edit-toolbar strong { margin-right: 6px; }
+#edit-info { flex: 1 1 170px; }
+#edit-preview { flex-basis: 100%; overflow-wrap: anywhere; max-height: 7em; overflow: auto; padding: 8px 12px; background: #eef8f4; border-left: 3px solid #278365; }
+#edit-delete:enabled { color: #9b2e29; }
+.ocr-region[data-gap] { border: 1px dashed #995708; background: #f3c16144; }
+.ocr-region[data-picked] { outline: 2px solid #0b704c; background: #38b88950; z-index: 4; }
+.ocr-line[data-picked] { background: #e1f4eb; border-color: #278365; }

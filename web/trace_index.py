@@ -38,7 +38,12 @@ class EvidenceVectorIndex:
     def __exit__(self, *_: object) -> None:
         self.client.close()
 
-    def prepare(self, encode: Callable[[list[str]], list[list[float]]]) -> int:
+    def prepare(
+        self,
+        encode: Callable[[list[str]], list[list[float]]],
+        *,
+        reuse_from: str | None = None,
+    ) -> int:
         from qdrant_client import models
 
         size = len(self.documents)
@@ -46,7 +51,21 @@ class EvidenceVectorIndex:
         if exists and self.client.count(self.collection, exact=True).count == size:
             return 0
 
-        vectors = encode([str(document["text"]) for document in self.documents])
+        texts = [str(document["text"]) for document in self.documents]
+        cached = {}
+        if reuse_from and self.client.collection_exists(reuse_from):
+            points, _ = self.client.scroll(
+                reuse_from, limit=2000, with_vectors=True, with_payload=["text"]
+            )
+            cached = {
+                point.payload["text"]: point.vector
+                for point in points
+                if point.payload and isinstance(point.vector, list)
+            }
+        missing = list(dict.fromkeys(text for text in texts if text not in cached))
+        if missing:
+            cached.update(zip(missing, encode(missing), strict=True))
+        vectors = [cached[text] for text in texts]
         if not vectors or len(vectors) != size:
             raise ValueError("Evidence vectors are incomplete")
         if not exists:
@@ -67,7 +86,7 @@ class EvidenceVectorIndex:
                 ],
                 wait=True,
             )
-        return size
+        return len(missing)
 
     def search(
         self,

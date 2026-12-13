@@ -35,6 +35,17 @@ docling-tools models download rapidocr --rapidocr-backend-lang torch:ch \
 
 HTTP 接口 `POST /api/ocr/page?page=1` 接收文件的二进制请求体。返回的 `lines` 包含 OCR 原始行，每行含 `left`、`top`、`right` 和 `bottom`，坐标以预览左上角为原点，并按图像宽高归一化到 `0` 到 `1`。合并后的 `segments` 包含 `text` 和从零开始的原始行索引 `line_indexes`。
 
+### OCR 分片校对
+
+在 [OCR 对照页](http://127.0.0.1:5003/workspace/ocr.html) 上传图片或 PDF。校对按页保存，需要配置本地向量模型和 `qdrant-client>=1.10,<2`。
+
+1. 点击原图的识别框或右侧文字，再点「删除选中分片」。虚线框表示尚未分片的文字。
+2. 点击「多选识别框」，点选同页任意多个框，再点一次可以取消。预览按 OCR 阅读顺序排列。点击「生成新分片」后，选中的框会移入新分片，其余框留在原分片。可撤销或重做。
+3. 点击「保存本页校对」后再翻页。再次打开原文件可恢复校对结果。原页、识别框、校对版本和本地 Qdrant 索引保存在 `DOCLING_WEB_TRACE_INDEX_DIR` 下的 `ocr-review/`。同一模型下复用内容相同的向量，每片最多 2400 字。
+4. 点击「用校对证据溯源」，添加文书即可比对。也可在溯源页选择原文件或本页校对 JSON。单页校对直接使用已保存的索引。多页或多文件按页读取校对结果，再按整批证据建立检索索引。耗时对比里的即时计算仍按需计算证据向量。
+
+API 使用 `POST /api/ocr/review` 保存。从识别页响应中取 `source_digest`、`page`、`page_count`、`width`、`height`、`image` 和 `lines`，加上文件名 `filename` 与识别框分组 `groups`。例如 `[[0,2],[3]]` 将第 1、3 框合并，第 4 框独立，第 2 框留空。更新时传入上次保存的 `base_revision`。通过 `GET /api/ocr/review/{document_id}` 获取当前版本。溯源接口可用 `ocr_review: {document_id, revision}` 代替 `evidence`，支持同时传入 Word 校对引用 `review`。
+
 ## 文书溯源
 
 在同一工作台顶部打开「文书溯源」，或访问 <http://127.0.0.1:5003/workspace/trace.html>。上传一份 Word、语义分片 JSON 或纯文本作为文书。证据可多选图片、PDF、OCR JSON、Markdown 或纯文本，然后点击「开始比对」。OCR 对照页的「下载本页 JSON」会导出文字、原页和对应的识别框。

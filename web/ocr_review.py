@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
+from hashlib import sha256
 from io import BytesIO
 from itertools import islice, pairwise
 from math import isfinite, sqrt
@@ -75,6 +76,7 @@ class OcrPage:
     image: str
     lines: list[OcrLine]
     segments: list[OcrSegment]
+    source_digest: str = ""
 
 
 def _continues_line(previous: OcrLine, following: OcrLine) -> tuple[bool, bool]:
@@ -295,6 +297,7 @@ def _recognize(data: bytes, page_number: int) -> OcrPage:
         with BytesIO() as buffer:
             image.save(buffer, format="PNG")
             return OcrPage(
+                source_digest=sha256(data).hexdigest(),
                 page=page_number,
                 page_count=page_count,
                 width=image.width,

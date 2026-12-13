@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="./workspace.css">
     <link rel="stylesheet" href="./ocr.css">
     <script src="./ocr.js" defer></script>
+    <script src="./ocr-edit.js" defer></script>
   </head>
   <body>
     <header class="app-header">
@@ -38,6 +39,18 @@
       </div>
 
       <p id="ocr-error" class="error" role="alert" hidden></p>
+      <section id="ocr-edit" class="panel edit-toolbar" aria-label="OCR 分片校对" hidden>
+        <strong>分片校对</strong>
+        <button id="edit-pick" class="text-button">多选识别框</button>
+        <button id="edit-create" class="text-button" hidden>生成新分片</button>
+        <button id="edit-delete" class="text-button" disabled>删除选中分片</button>
+        <button id="edit-undo" class="text-button" disabled>撤销</button>
+        <button id="edit-redo" class="text-button" disabled>重做</button>
+        <span id="edit-info" class="hint" role="status"></span>
+        <button id="edit-save" class="text-button ocr-pick">保存本页校对</button>
+        <a id="edit-trace" class="text-button nav-link" hidden>用校对证据溯源</a>
+        <p id="edit-preview" hidden></p>
+      </section>
       <div class="ocr-grid">
         <section class="panel ocr-pane" aria-labelledby="source-title">
           <div class="ocr-pane-header">

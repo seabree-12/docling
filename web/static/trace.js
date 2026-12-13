@@ -29,6 +29,28 @@ let rankings = null;
 let changed = new Set();
 let loadedFiles = [];
 let linkedReview = null;
+let linkedOcr = null;
+let ocrRef = null;
+const ocrHint = byId("trace-ocr-review");
+
+async function preloadOcr() {
+  const id = new URLSearchParams(location.search).get("ocr");
+  if (!id || !/^[a-f0-9]{64}$/.test(id)) return;
+  try {
+    linkedOcr = await requestJson(`../api/ocr/review/${id}`);
+    evidenceInput.required = false;
+    ocrHint.textContent = `校对证据 · ${linkedOcr.filename} · 第 ${linkedOcr.page} 页 · ${linkedOcr.segments.length} 个分片`;
+    ocrHint.hidden = Boolean(evidenceInput.files.length);
+  } catch (error) {
+    setError(error.message);
+  }
+}
+
+evidenceInput.addEventListener("change", () => {
+  ocrHint.hidden = !linkedOcr || Boolean(evidenceInput.files.length);
+  loadedFiles = [];
+});
+void preloadOcr();
 
 function extension(file) {
   return file.name.split(".").pop().toLowerCase();
@@ -190,14 +212,30 @@ function readOcrPage(result, source, filename) {
     const indexes = Array.isArray(part.line_indexes)
       ? [...new Set(part.line_indexes.filter((index) => Number.isInteger(index) && index >= 0 && index < result.lines.length))]
       : [];
-    for (const text of textParts(part.text)) {
+    const reviewed = result.format === "docling.ocr-review.v1";
+    for (const text of reviewed ? [part.text] : textParts(part.text)) {
       addEvidence({
-        text, source, page: number, order: order++, file: label,
+        text, source, page: number, order: reviewed ? 2 * order++ : order++, file: label,
         pageKey, line: null, indexes,
         boxes: indexes.map((index) => coordinates(result.lines[index])).filter(Boolean),
       });
     }
   }
+}
+
+async function readOriginalPage(file, source, number, digest) {
+  let result = digest ? await requestJson(`../api/ocr/review/source/${digest}/${number}`) : null;
+  if (!result) {
+    result = await requestJson(`../api/ocr/page?page=${number}`, { method: "POST", body: file });
+    if (!digest) {
+      result = await requestJson(`../api/ocr/review/source/${result.source_digest}/${number}`) ?? result;
+    }
+  }
+  if (result.revision && result.page_count === 1 && evidenceInput.files.length === 1) {
+    ocrRef = { document_id: result.document_id, revision: result.revision };
+  }
+  readOcrPage(result, source, file.name);
+  return result;
 }
 
 async function readEvidence(file, source) {
@@ -219,20 +257,28 @@ async function readEvidence(file, source) {
   }
   if (kind === "json") {
     const data = JSON.parse(await importedText(file));
+    if (data.format === "docling.ocr-review.v1") {
+      if (!/^[a-f0-9]{64}$/.test(data.document_id)) throw new Error("OCR 校对编号无效。");
+      const saved = await requestJson(`../api/ocr/review/${data.document_id}`);
+      if (data.revision !== saved.revision) throw new Error("OCR 校对版本已更新，请重新下载。");
+      readOcrPage(saved, source, file.name);
+      if (evidenceInput.files.length === 1) ocrRef = { document_id: saved.document_id, revision: saved.revision };
+      return;
+    }
     const entries = Array.isArray(data) ? data : Array.isArray(data.pages) ? data.pages : [data];
     entries.forEach((entry) => readOcrPage(entry, source, file.name));
     return;
   }
   if (file.size > nativeLimit) throw new Error(`“${file.name}”超过 20 MB。可导入已有的 OCR JSON 或 Markdown。`);
-  const first = await requestJson("../api/ocr/page?page=1", { method: "POST", body: file });
-  if (first.page_count + pages.size > maxImagePages) {
+  const hash = crypto.subtle && await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+  const digest = hash && Array.from(new Uint8Array(hash), (value) => value.toString(16).padStart(2, "0")).join("");
+  const first = await readOriginalPage(file, source, 1, digest);
+  if (first.page_count + pages.size - 1 > maxImagePages) {
     throw new Error(`“${file.name}”使总页数超过 ${maxImagePages} 页。可分批处理，或导入已有的 OCR 文本。`);
   }
-  readOcrPage(first, source, file.name);
   for (let index = 2; index <= first.page_count; index += 1) {
     progress.textContent = `正在识别 ${file.name} 第 ${index} / ${first.page_count} 页`;
-    const result = await requestJson(`../api/ocr/page?page=${index}`, { method: "POST", body: file });
-    readOcrPage(result, source, file.name);
+    await readOriginalPage(file, source, index, digest);
   }
 }
 
@@ -246,7 +292,8 @@ function sourceDescription(items) {
   if (lines.length) {
     const lower = Math.min(...lines);
     const upper = Math.max(...lines);
-    parts.push(lower === upper ? `第 ${lower} 行` : `第 ${lower}–${upper} 行`);
+    const contiguous = upper - lower + 1 === new Set(lines).size;
+    parts.push(contiguous && lower !== upper ? `第 ${lower}–${upper} 行` : `第 ${lines.join("、")} 行`);
   }
   return parts.join(" · ");
 }
@@ -448,7 +495,7 @@ function showBenchmark(result) {
 byId("trace-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const files = [...evidenceInput.files];
-  if ((!statementInput.files[0] && !linkedReview) || !files.length) return;
+  if ((!statementInput.files[0] && !linkedReview) || (!files.length && !linkedOcr)) return;
   if (files.length > 30) {
     setError("单次最多导入 30 个证据文件。请分批处理。");
     return;
@@ -489,8 +536,15 @@ byId("trace-form").addEventListener("submit", async (event) => {
     reviewedSource.hidden = !source.review;
     if (source.review) reviewedSource.textContent = `校对文书：${source.name} · ${statements.length} 个分片 · 复用已保存文书向量`;
     if (!statements.length || statements.length > maxStatements) throw new Error(`单次需包含 1–${maxStatements} 条文书内容。`);
-    if (loadedFiles.length !== files.length || !files.every((file, index) => file === loadedFiles[index])) {
+    if (!files.length && linkedOcr) {
+      pages = new Map();
+      evidence = [];
+      readOcrPage(linkedOcr, 0, linkedOcr.filename);
+      ocrRef = { document_id: linkedOcr.document_id, revision: linkedOcr.revision };
       loadedFiles = [];
+    } else if (loadedFiles.length !== files.length || !files.every((file, index) => file === loadedFiles[index])) {
+      loadedFiles = [];
+      ocrRef = null;
       evidence = [];
       pages = new Map();
       for (const [index, file] of files.entries()) {
@@ -507,9 +561,9 @@ byId("trace-form").addEventListener("submit", async (event) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         ...(source.review ? { review: source.review } : { statements: statements.map(({ text }) => ({ text })) }),
-        evidence: evidence.map(({ text, source, page, order, file, line, indexes, boxes }) => (compare || rank)
+        ...(ocrRef ? { ocr_review: ocrRef } : { evidence: evidence.map(({ text, source, page, order, file, line, indexes, boxes }) => (compare || rank)
           ? { text, source, page, order, filename: file, line, line_indexes: indexes, boxes }
-          : { text, source, page, order }),
+          : { text, source, page, order }) }),
       }),
     });
     if (rank) {
@@ -519,7 +573,7 @@ byId("trace-form").addEventListener("submit", async (event) => {
     } else {
       results = compare ? showBenchmark(response) : response;
     }
-    progress.textContent = "比对完成。";
+    progress.textContent = ocrRef ? "比对完成。已使用本页校对证据和 Qdrant 索引。" : "比对完成。";
     filter.value = "all";
     showSummary();
   } catch (error) {
